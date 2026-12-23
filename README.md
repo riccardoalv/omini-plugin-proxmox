@@ -1,6 +1,6 @@
 # omini-plugin-proxmox
 
-[Omini](https://github.com/riccardoalv/omini) plugin for **Proxmox VE**, through its official REST API with an API token. It reads a single host or a whole cluster, and reports every running VM and container as its own device, **placed under the node that runs it**.
+[Omini](https://github.com/riccardoalv/omini) plugin for **Proxmox VE**, through its official REST API with an API token. It reads a single host or a whole cluster, and reports every VM and container as its own device, **placed under the node that runs it**; one that is shut down stays there, offline.
 
 It reads with `GET` requests only, and never starts, stops or refreshes anything (not even the package list). The only changes it makes, when asked from Omini, are to a VM's or container's network device: its VLANs, or switching its link on or off (below), with a token that has the role for it.
 
@@ -20,11 +20,11 @@ It reads with `GET` requests only, and never starts, stops or refreshes anything
 | Guest IPs, IPv4 and IPv6 (global and ULA; link-local `fe80::` left out): QEMU guest agent (VMs), container interfaces (LXC), static IPs in the config (`ip`, `ip6`) | Guest addresses |
 | Byte counters of each guest NIC (the host's `tap`/`veth` devices) | Guest traffic |
 
-Stopped guests and templates are not reported. Works with Proxmox VE 7 and later (8.x and 9.x documented), and needs Omini 1.7 or later (the SDK with the plugin toolkit).
+**Stopped guests** are reported too, marked `stopped`, from their configuration alone: name, model, OS type, vCPUs and memory assigned, network devices (MACs, bridge, VLANs, static IPs in the config). Nothing live (CPU %, memory used, uptime, disk use, traffic, the guest agent's or the container's addresses: the guest agent and the container's interfaces are not asked, they answer only while it runs). Omini draws them offline under their node, whatever a router still remembers of them (an ARP entry, a DHCP lease), and raises no "device offline" alert for them: they were shut down on purpose. This needs an Omini that knows stopped devices (1.15 or later); an older one gets running guests only, as before. Templates are never reported. Works with Proxmox VE 7 and later (8.x and 9.x documented), and needs Omini 1.7 or later (the SDK with the plugin toolkit).
 
 ### How guests are placed
 
-Each running guest is reported as a device (role `server`, key = the MAC of its first NIC) with a neighbor of protocol `other`:
+Each guest is reported as a device (role `server`, key = the MAC of its first NIC) with a neighbor of protocol `other`:
 
 ```json
 {"local_port": "net0", "protocol": "other", "remote_name": "pve1", "remote_port": "vmbr0",
@@ -75,7 +75,7 @@ A Linux bond (`type: bond` in the node's network, its ports in `slaves`) is repo
 Omini keeps a history of each device's configuration (once a day and after each change it makes). The plugin gives, as sorted JSON:
 
 - **each node**: its network configuration (`GET /nodes/{node}/network`, sorted by interface), without live state (`active`, `exists`, `priority`);
-- **each running VM and container** that Omini shows: its configuration (`GET /nodes/{node}/{qemu|lxc}/{vmid}/config`) and its type and ID, without `digest` (a checksum), `lock` (a running task) and the secrets `cipassword` (cloud-init password, even hashed) and `sshkeys`.
+- **each VM and container** that Omini shows (stopped ones too, where Omini shows them): its configuration (`GET /nodes/{node}/{qemu|lxc}/{vmid}/config`) and its type and ID, without `digest` (a checksum), `lock` (a running task) and the secrets `cipassword` (cloud-init password, even hashed) and `sshkeys`.
 
 Only configuration goes in, so two backups differ only when the configuration changed. Omini never restores them. They need no extra privilege: PVEAuditor's `Sys.Audit` and `VM.Audit` already read both.
 
@@ -137,7 +137,7 @@ CPU of nodes and guests is reported by the API as a fraction (0–1) and turned 
 - **Default gateway** is reported as a gateway with status `unknown` (Proxmox VE does not monitor it); the node is a server, so its uplink is not drawn as a WAN.
 - **Guests without a network device** are not reported (nothing to place them by). Guest VLANs (tag and trunks) are reported only for NICs on a VLAN-aware or Open vSwitch bridge, the ones Omini can change.
 - A guest that moves to another node (migration) moves with the next collection.
-- **Backups of stopped guests** are not made: like collect, the plugin reports running guests only.
+- **A stopped guest is never changed**: its VLANs and link are changed only while it runs (Omini offers changes on devices that are online only).
 
 ### Not verified on hardware
 

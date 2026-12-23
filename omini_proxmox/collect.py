@@ -1,5 +1,6 @@
 """Turns Proxmox VE API answers into Omini devices: one per node, plus one per
-running guest (VM or container), hung under the node that runs it."""
+guest (VM or container), hung under the node that runs it; a stopped guest is
+reported stopped, from its configuration (where the running Omini knows it)."""
 
 from __future__ import annotations
 
@@ -535,6 +536,9 @@ def guest_device(
 ) -> Device | None:
     vmid = row.get("vmid")
     base = f"/nodes/{segment(host.node)}/{kind}/{segment(vmid)}"
+    # A stopped guest is reported from its configuration alone: the guest
+    # agent and the container's interfaces answer only while it runs.
+    stopped = row.get("status") != "running"
     config = optional("guests", missing, lambda: c.get(base + "/config"), None)
     if not isinstance(config, dict):
         return None
@@ -542,7 +546,9 @@ def guest_device(
     if not nics:
         log.info("guest %s has no network device: not reported", vmid)
         return None
-    if kind == "qemu" and agent_enabled(config):
+    if stopped:
+        addrs = {}
+    elif kind == "qemu" and agent_enabled(config):
         addrs = optional(
             "agent",
             missing,
@@ -562,7 +568,8 @@ def guest_device(
 
     interfaces = []
     for nic in nics:
-        rx, tx = counters.get((str(vmid), nic.index), (None, None))
+        # A stopped guest's tap or veth device is gone: no counters.
+        rx, tx = (None, None) if stopped else counters.get((str(vmid), nic.index), (None, None))
         interfaces.append(
             Interface(
                 name=f"net{nic.index}",
@@ -595,7 +602,8 @@ def guest_device(
     )
     ostype = str(config.get("ostype") or "")
     disk = []
-    if kind == "lxc" and counter(row.get("maxdisk")):
+    live_lxc = kind == "lxc" and not stopped  # a running container: real use
+    if live_lxc and counter(row.get("maxdisk")):
         disk = [
             Storage(
                 mount="/",
@@ -612,13 +620,14 @@ def guest_device(
         role="server",
         model="LXC container" if kind == "lxc" else "QEMU/KVM virtual machine",
         os_version=(LXC_OS if kind == "lxc" else QEMU_OS).get(ostype),
-        uptime_s=counter(row.get("uptime")),
-        cpu_pct=fraction_pct(row.get("cpu")),
+        # A stopped guest has no live readings: only what it is configured with.
+        uptime_s=None if stopped else counter(row.get("uptime")),
+        cpu_pct=None if stopped else fraction_pct(row.get("cpu")),
         # A VM's memory as the host sees it includes the guest's own caches (a
         # TrueNAS with its ZFS cache shows 100 %): not a measure of how full it
         # is, so only what it was given is reported. Containers share the
         # host's kernel: their use is real.
-        mem_pct=pct(row.get("mem"), row.get("maxmem")) if kind == "lxc" else None,
+        mem_pct=pct(row.get("mem"), row.get("maxmem")) if live_lxc else None,
         storage=disk or None,
         macs=sorted({n.mac for n in nics}),
         ips=ips or None,
@@ -628,19 +637,41 @@ def guest_device(
             Device,
             cpu_count=counter(row.get("cpus") or row.get("maxcpu")) or None,
             mem_total_bytes=counter(row.get("maxmem")),
-            mem_used_bytes=counter(row.get("mem")) if kind == "lxc" else None,
+            mem_used_bytes=counter(row.get("mem")) if live_lxc else None,
+            stopped=True if stopped else None,
         ),
     )
 
 
-def running_guests(c: Client, node: str, missing: list[str]) -> list[tuple[str, dict[str, Any]]]:
+def reports_stopped() -> bool:
+    """Whether the running Omini knows stopped devices (its SDK has the field).
+    An older one would reject them: there, stopped guests are left out."""
+    return "stopped" in Device.model_fields
+
+
+def node_guests(c: Client, node: str, missing: list[str]) -> list[tuple[str, dict[str, Any]]]:
+    """Every VM and container of the node, running or not. Templates are left
+    out: they never run, they are not machines."""
     out = []
     for kind in ("qemu", "lxc"):
         rows = optional("guests", missing, lambda k=kind: c.get(f"/nodes/{segment(node)}/{k}"), [])
         for row in sorted(rows or [], key=lambda r: counter(r.get("vmid")) or 0):
-            if row.get("status") == "running" and not flag(row.get("template")):
+            if not flag(row.get("template")):
                 out.append((kind, row))
     return out
+
+
+def running_guests(c: Client, node: str, missing: list[str]) -> list[tuple[str, dict[str, Any]]]:
+    return [(k, r) for k, r in node_guests(c, node, missing) if r.get("status") == "running"]
+
+
+def reported_guests(c: Client, node: str, missing: list[str]) -> list[tuple[str, dict[str, Any]]]:
+    """The guests collect reports (and backup saves): stopped ones too (drawn
+    offline under the node) where the running Omini knows them, else the
+    running ones only."""
+    if reports_stopped():
+        return node_guests(c, node, missing)
+    return running_guests(c, node, missing)
 
 
 # --- a node and its guests ---------------------------------------------------
@@ -711,7 +742,7 @@ def node_devices(
         ip=mgmt_ip,
         vlan_bridges={str(r["iface"]) for r in rows if r.get("iface") and vlan_capable(r)},
     )
-    guests = running_guests(c, node, missing)
+    guests = reported_guests(c, node, missing)
     found = pool.map(lambda g: guest_device(c, g[0], g[1], host, counters, missing), guests)
     return [host_device, *(g for g in found if g is not None)]
 
@@ -860,8 +891,9 @@ def guest_backup(kind: str, vmid: Any, config: dict[str, Any]) -> dict[str, Any]
 
 
 def node_backups(c: Client, node: str, ip_hint: str | None) -> list[ConfigBackup]:
-    """The node's network configuration, then each running guest's
-    configuration, keyed as collect reports them."""
+    """The node's network configuration, then the configuration of each guest
+    collect reports (a stopped one's reads the same), keyed as collect reports
+    them."""
     path = f"/nodes/{segment(node)}"
     missing: list[str] = []
     out: list[ConfigBackup] = []
@@ -876,7 +908,7 @@ def node_backups(c: Client, node: str, ip_hint: str | None) -> list[ConfigBackup
                 content=as_json({"node": node, "network": network_backup(rows)}),
             )
         )
-    for kind, row in running_guests(c, node, missing):
+    for kind, row in reported_guests(c, node, missing):
         vmid = row.get("vmid")
         config = optional(
             "guests", missing, lambda k=kind, v=vmid: c.get(f"{path}/{k}/{segment(v)}/config"), None
@@ -899,8 +931,8 @@ def node_backups(c: Client, node: str, ip_hint: str | None) -> list[ConfigBackup
 
 
 def backup(cfg: Config) -> list[ConfigBackup]:
-    """Each node's network configuration and each running guest's
-    configuration (what collect reports), as sorted JSON. Only configuration:
+    """Each node's network configuration and each guest's configuration (the
+    guests collect reports), as sorted JSON. Only configuration:
     no status, counters or uptimes, so that two backups differ only when the
     configuration changed."""
     c = client_from(cfg)
@@ -963,7 +995,9 @@ def same_nic(value: Any, wanted: str) -> bool:
 
 
 def find_guest(c: Client, key: str) -> tuple[str, str, str, dict[str, Any]]:
-    """(node, kind, vmid, config) of the guest whose first MAC is key."""
+    """(node, kind, vmid, config) of the running guest whose first MAC is key.
+    A stopped guest is offline on the map, and Omini changes only devices that
+    are online: it is never looked for."""
     missing: list[str] = []
     nodes, _ = cluster_nodes(c, missing)
     for n in nodes:

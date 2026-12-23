@@ -13,7 +13,8 @@ def by_name(devices):
 
 def test_reads_the_node(pve, cfg):
     devices = by_name(collect(cfg))
-    assert list(devices) == ["pve1", "homeassistant", "jellyfin"]  # running guests only
+    # Running and stopped guests; never a template (debian-template).
+    assert list(devices) == ["pve1", "homeassistant", "games", "jellyfin", "old-pihole"]
     node = devices["pve1"]
     assert node.key == "bc:24:11:00:00:0a"  # hwaddress of vmbr0, normalized
     assert node.role == "server" and node.vendor == "Proxmox"
@@ -105,6 +106,42 @@ def test_container_hangs_under_its_node(pve, cfg):
     assert (nb.local_port, nb.remote_port, nb.remote_name) == ("net0", "vmbr0", "pve1")
 
 
+def test_a_stopped_vm_is_reported_stopped_under_its_node(pve, cfg):
+    devices = by_name(collect(cfg))
+    vm = devices["games"]
+    assert vm.stopped is True
+    assert vm.key == "bc:24:11:a5:5a:a6" and [m.root for m in vm.macs] == ["bc:24:11:a5:5a:a6"]
+    assert vm.model == "QEMU/KVM virtual machine" and vm.os_version == "Windows 11"
+    # What it is configured with; nothing live.
+    assert (vm.cpu_count, vm.mem_total_bytes) == (4, 8589934592)
+    assert vm.uptime_s is None and vm.cpu_pct is None and vm.mem_pct is None
+    assert vm.ips is None and vm.host is None
+    [net0] = vm.interfaces
+    assert (net0.name, net0.rx_bytes, net0.tx_bytes) == ("net0", None, None)
+    [nb] = vm.neighbors
+    assert (nb.protocol, nb.remote_name, nb.remote_port) == ("other", "pve1", "vmbr0")
+    # Its guest agent is enabled, but answers only while it runs: not asked.
+    assert not any(c.startswith("/nodes/pve1/qemu/101/agent") for c in pve.calls)
+    assert devices["homeassistant"].stopped is None  # running: the field is left out
+
+
+def test_a_stopped_container_keeps_its_static_address(pve, cfg):
+    ct = by_name(collect(cfg))["old-pihole"]
+    assert ct.stopped is True and ct.model == "LXC container"
+    assert ct.ips == ["192.168.1.53"] and ct.host == "192.168.1.53"  # from its configuration
+    assert (ct.cpu_count, ct.mem_total_bytes) == (1, 536870912)
+    assert ct.mem_used_bytes is None and ct.mem_pct is None and ct.storage is None
+    assert not any(c.startswith("/nodes/pve1/lxc/201/interfaces") for c in pve.calls)
+
+
+def test_an_older_omini_gets_running_guests_only(pve, cfg, monkeypatch):
+    # Its SDK has no "stopped": a stopped guest would be rejected, so it is left out.
+    monkeypatch.setattr("omini_proxmox.collect.reports_stopped", lambda: False)
+    devices = by_name(collect(cfg))
+    assert list(devices) == ["pve1", "homeassistant", "jellyfin"]
+    assert not any("/101/" in c or "/201/" in c for c in pve.calls)
+
+
 def test_only_reads(pve, cfg):
     collect(cfg)
     connection_test(cfg)
@@ -168,13 +205,22 @@ def test_cluster_reads_every_online_node(pve, cfg):
     pve.routes["/nodes/pve2/network"]["data"][4]["options"] = ["hwaddress bc:24:11:00:00:0b"]
     pve.routes["/nodes/pve2/network"]["data"][4]["cidr"] = "192.168.1.11/24"
     pve.routes["/nodes/pve2/qemu"]["data"] = []
+    del pve.routes["/nodes/pve2/lxc"]["data"][1]  # old-pihole stays on pve1
     pve.routes["/nodes/pve2/lxc"]["data"][0]["name"] = "jellyfin2"
     cfg_net = pve.routes["/nodes/pve2/lxc/200/config"]["data"]
     cfg_net["net0"] = "name=eth0,bridge=vmbr0,hwaddr=BC:24:11:CC:00:01,ip=dhcp"
     pve.routes["/nodes/pve2/lxc/200/interfaces"]["data"] = []
 
     devices = by_name(collect(cfg))
-    assert list(devices) == ["pve1", "homeassistant", "jellyfin", "pve2", "jellyfin2"]
+    assert list(devices) == [
+        "pve1",
+        "homeassistant",
+        "games",
+        "jellyfin",
+        "old-pihole",
+        "pve2",
+        "jellyfin2",
+    ]
     assert devices["pve2"].host == "192.168.1.11" and devices["pve2"].key == "bc:24:11:00:00:0b"
     nb = devices["jellyfin2"].neighbors[0]
     assert (nb.remote_name, nb.remote_mac) == ("pve2", "bc:24:11:00:00:0b")

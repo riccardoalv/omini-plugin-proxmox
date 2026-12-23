@@ -206,6 +206,14 @@ def test_switches_a_containers_link_off(writable, cfg):
     assert next(i for i in ct.interfaces if i.name == "net0").enabled is False
 
 
+def test_a_stopped_guest_is_never_changed(writable, cfg):
+    # Omini changes only devices that are online; a stopped VM is not one.
+    off = Change(device="bc:24:11:a5:5a:a6", kind="port.enabled", port="net0", value=False)
+    with pytest.raises(PluginError, match="no running VM or container"):
+        collect_module.apply(cfg, off)
+    assert not writable.puts
+
+
 def test_a_link_change_needs_the_network_role(writable, cfg):
     inner = writable.handler
 

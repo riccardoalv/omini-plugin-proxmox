@@ -1,0 +1,11 @@
+{"data": {
+  "name": "games",
+  "ostype": "win11",
+  "agent": "1",
+  "cores": 4,
+  "memory": "8192",
+  "boot": "order=scsi0",
+  "scsi0": "local-lvm:vm-101-disk-0,size=128G",
+  "net0": "virtio=BC:24:11:A5:5A:A6,bridge=vmbr0,firewall=1",
+  "digest": "a1b2c3d4e5f60718"
+}}

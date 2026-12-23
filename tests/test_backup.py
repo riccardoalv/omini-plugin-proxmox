@@ -15,6 +15,16 @@ def test_one_backup_per_device_collect_reports(pve, cfg):
     assert all(b.format == "json" for b in backups.values())
 
 
+def test_a_stopped_guests_configuration_is_backed_up(pve, cfg, monkeypatch):
+    games = json.loads(by_device(backup(cfg))["bc:24:11:a5:5a:a6"].content)
+    assert (games["type"], games["vmid"], games["config"]["name"]) == ("qemu", 101, "games")
+    # An older Omini, which does not show stopped guests, gets running ones only.
+    monkeypatch.setattr("omini_proxmox.collect.reports_stopped", lambda: False)
+    backups = by_device(backup(cfg))
+    assert set(backups) == {d.key for d in collect(cfg)}
+    assert "bc:24:11:a5:5a:a6" not in backups
+
+
 def test_node_network_without_live_state(pve, cfg):
     node = json.loads(by_device(backup(cfg))["bc:24:11:00:00:0a"].content)
     assert node["node"] == "pve1"
@@ -60,7 +70,12 @@ def test_a_missing_privilege_skips_only_that_part(pve, cfg):
     pve.errors["/nodes/pve1/network"] = 403
     backups = by_device(backup(cfg))
     # Without the network, the node's key is unknown: no node backup.
-    assert set(backups) == {"bc:24:11:aa:00:01", "bc:24:11:bb:00:01"}
+    assert set(backups) == {
+        "bc:24:11:aa:00:01",
+        "bc:24:11:a5:5a:a6",
+        "bc:24:11:bb:00:01",
+        "bc:24:11:bb:01:01",
+    }
 
 
 def test_backup_never_writes(pve, cfg):

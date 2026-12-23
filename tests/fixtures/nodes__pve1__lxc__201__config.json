@@ -1,0 +1,11 @@
+{"data": {
+  "hostname": "old-pihole",
+  "ostype": "alpine",
+  "arch": "amd64",
+  "cores": 1,
+  "memory": 512,
+  "rootfs": "local-lvm:vm-201-disk-0,size=8G",
+  "net0": "name=eth0,bridge=vmbr0,hwaddr=BC:24:11:BB:01:01,ip=192.168.1.53/24,type=veth",
+  "unprivileged": 1,
+  "digest": "0f1e2d3c4b5a6978"
+}}
